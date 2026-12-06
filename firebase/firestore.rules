@@ -1,0 +1,583 @@
+rules_version = '2';
+
+// U-TRADE security rules. Data layers:
+//   lib/data/repositories/firestore_trade_repository.dart  (members)
+//   lib/data/repositories/firestore_admin_repository.dart  (admin dashboard)
+//
+// Principles:
+//  - Private profiles (users/*) are readable only by their owner and admins.
+//  - Public marketplace data (suppliers, active products, open requests,
+//    plans) is readable by anyone, including guests.
+//  - Verification, plans and account status are admin-controlled: members
+//    can never change them on their own records.
+//  - Quotes and conversations are visible only to the two parties (admins
+//    see conversation metadata, never message contents).
+//  - Suspended members can't create or change marketplace content.
+//  - Every admin change is accompanied by an append-only admin_logs entry.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function userDoc() { return /databases/$(database)/documents/users/$(me()); }
+
+    // Built-in super-admin (must be a verified email, e.g. Google sign-in).
+    function isSuperAdmin() {
+      return signedIn()
+        && request.auth.token.get('email', '') == 'paulelite606@gmail.com'
+        && request.auth.token.get('email_verified', false) == true;
+    }
+    function isAdmin() {
+      return isSuperAdmin()
+        || (signedIn() && exists(/databases/$(database)/documents/admins/$(me())));
+    }
+    function isActiveMember() {
+      return signedIn()
+        && (!exists(userDoc()) || get(userDoc()).data.get('status', 'active') != 'suspended');
+    }
+    function isSupplier() {
+      return isActiveMember() && exists(/databases/$(database)/documents/suppliers/$(me()));
+    }
+    // ------------------------------------------------- plan allowances
+    // Calendar month and Monday-to-Sunday week (UTC), as in UsageCounters.
+    function monthKey() { return request.time.year() * 12 + request.time.month() - 1; }
+    function weekKey() {
+      return int(math.floor((request.time.toMillis() / 86400000 + 3) / 7));
+    }
+    function myPlanId() {
+      return exists(userDoc()) ? get(userDoc()).data.get('plan_id', 'free') : 'free';
+    }
+    // A limit from the member's plan; Freemium ('free') falls back to
+    // [freemium] when the plan document doesn't set it. null = unlimited.
+    function planLimit(field, freemium) {
+      let planId = myPlanId();
+      let path = /databases/$(database)/documents/plans/$(planId);
+      return exists(path)
+        ? get(path).data.get(field, planId == 'free' ? freemium : null)
+        : (planId == 'free' ? freemium : null);
+    }
+    function usageAfter() {
+      return getAfter(/databases/$(database)/documents/usage/$(me())).data;
+    }
+    // Creating a product must bump this month's upload counter, within the
+    // plan's allowance (Freemium: 2 per month).
+    function withinMonthlyUploads() {
+      let limit = planLimit('max_products_per_month', 2);
+      return limit == null
+        || (usageAfter().get('product_month', -1) == monthKey()
+          && usageAfter().get('products_this_month', 0) <= limit);
+    }
+    // Starting a conversation with a seller uses one of the week's new
+    // contacts (Freemium: 2 per week); replies are never limited.
+    function withinWeeklyContacts(otherId) {
+      let limit = planLimit('max_new_contacts_per_week', 2);
+      return limit == null
+        || !exists(/databases/$(database)/documents/suppliers/$(otherId))
+        || (usageAfter().get('contact_week', -1) == weekKey()
+          && usageAfter().get('contacts_this_week', 0) <= limit);
+    }
+
+    function isVerifiedSupplier() {
+      return isSupplier()
+        && get(/databases/$(database)/documents/suppliers/$(me())).data.verification_status == 'verified';
+    }
+    function text(v, max) { return v is string && v.size() <= max; }
+    function required(v, max) { return text(v, max) && v.trim().size() > 0; }
+    function optionalText(v, max) { return v == null || text(v, max); }
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+    // True when the update doesn't touch any of these fields.
+    function untouched(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ---------------------------------------------------------------- users
+    match /users/{userId} {
+      allow read: if (signedIn() && me() == userId) || isAdmin();
+      allow create: if signedIn() && me() == userId
+        && !('status' in request.resource.data)
+        && !('plan_id' in request.resource.data)
+        && validProfile();
+      allow update: if (signedIn() && me() == userId
+          && untouched(['status', 'plan_id'])
+          && validProfile())
+        || (isAdmin()
+          && changedOnly(['status', 'role', 'plan_id'])
+          && request.resource.data.get('status', 'active') in ['active', 'suspended']
+          && request.resource.data.role in ['buyer', 'supplier']
+          && request.resource.data.get('plan_id', 'free') is string);
+      allow delete: if false;
+
+      // Push tokens registered by the member's devices (read by the
+      // notifyOnMessage Cloud Function via the Admin SDK).
+      match /devices/{deviceId} {
+        allow read, delete: if signedIn() && me() == userId;
+        allow create, update: if signedIn() && me() == userId
+          && required(request.resource.data.token, 4096)
+          && request.resource.data.platform in ['android', 'ios', 'web'];
+      }
+
+      // In-app notifications, created only by Cloud Functions.
+      match /notifications/{notificationId} {
+        allow read, delete: if signedIn() && me() == userId;
+        allow update: if signedIn() && me() == userId
+          && changedOnly(['read'])
+          && request.resource.data.read is bool;
+        allow create: if false;
+      }
+
+      match /settings/{settingId} {
+        allow read: if signedIn() && me() == userId;
+        allow write: if signedIn() && me() == userId
+          && settingId == 'notifications'
+          && request.resource.data.keys().hasOnly(['messages', 'email'])
+          && request.resource.data.get('messages', true) is bool
+          && request.resource.data.get('email', true) is bool;
+      }
+
+      function validProfile() {
+        let d = request.resource.data;
+        return d.role in ['buyer', 'supplier']
+          && required(d.full_name, 120)
+          && text(d.country, 80)
+          && optionalText(d.company_name, 120)
+          && optionalText(d.phone, 40);
+      }
+    }
+
+    // ------------------------------------------------------------ suppliers
+    match /suppliers/{supplierId} {
+      allow read: if true;
+      allow create: if isActiveMember() && me() == supplierId
+        && request.resource.data.verification_status in ['unverified', 'pending']
+        && !('plan_id' in request.resource.data)
+        && !('deals_completed' in request.resource.data)
+        && !('rating_count' in request.resource.data)
+        && !('rating_sum' in request.resource.data)
+        && validSupplier();
+      allow update: if (isActiveMember() && me() == supplierId
+          && request.resource.data.verification_status == resource.data.verification_status
+          && request.resource.data.created_at == resource.data.created_at
+          && untouched(['plan_id', 'deals_completed', 'last_deal_completed_at', 'rating_count', 'rating_sum'])
+          && validSupplier())
+        // Submitting verification documents marks the company pending.
+        || (isActiveMember() && me() == supplierId
+          && changedOnly(['verification_status', 'updated_at'])
+          && request.resource.data.verification_status == 'pending'
+          && resource.data.verification_status != 'verified'
+          && getAfter(/databases/$(database)/documents/verifications/$(me())).data.status == 'submitted')
+        || (isAdmin()
+          && changedOnly(['verification_status', 'plan_id'])
+          && request.resource.data.verification_status in ['verified', 'pending', 'unverified']);
+      allow delete: if false;
+
+      function validSupplier() {
+        let d = request.resource.data;
+        return required(d.name, 120)
+          && required(d.country, 80)
+          && d.owner_id == supplierId
+          && optionalText(d.city, 80)
+          && optionalText(d.business_type, 60)
+          && optionalText(d.description, 2000)
+          && optionalText(d.website, 200)
+          && d.category_ids is list && d.category_ids.size() <= 10;
+      }
+    }
+
+    // ------------------------------------------------------------- products
+    match /products/{productId} {
+      // `resource == null` lets a supplier check whether a new id is free.
+      allow read: if resource == null
+        || resource.data.is_active == true
+        || (signedIn() && resource.data.supplier_id == me())
+        || isAdmin();
+      // Only suppliers U-TRADE has verified may list products.
+      allow create: if isVerifiedSupplier()
+        && request.resource.data.supplier_id == me()
+        && request.resource.data.is_verified == true
+        && withinMonthlyUploads()
+        && validProduct();
+      // Unverified (e.g. revoked) suppliers may still hide/show listings.
+      allow update: if (isActiveMember()
+          && resource.data.supplier_id == me()
+          && request.resource.data.supplier_id == me()
+          && request.resource.data.is_verified == resource.data.is_verified
+          && request.resource.data.created_at == resource.data.created_at
+          && (isVerifiedSupplier() || changedOnly(['is_active', 'updated_at']))
+          && validProduct())
+        || (isAdmin() && changedOnly(['is_active', 'is_verified', 'updated_at']));
+      allow delete: if (signedIn() && resource.data.supplier_id == me()) || isAdmin();
+
+      function validProduct() {
+        let d = request.resource.data;
+        return required(d.name, 120)
+          && text(d.description, 2000)
+          && required(d.category_id, 60)
+          && required(d.country, 80)
+          && required(d.unit, 60)
+          && text(d.image_url, 1000)
+          && optionalText(d.min_order, 80)
+          && d.is_active is bool;
+      }
+    }
+
+    // ----------------------------------------------------- buying requests
+    match /rfqs/{rfqId} {
+      allow read: if resource == null
+        || resource.data.status == 'open'
+        || (signedIn() && resource.data.buyer_id == me())
+        || isAdmin();
+      allow create: if isActiveMember()
+        && request.resource.data.buyer_id == me()
+        && request.resource.data.status == 'open'
+        && request.resource.data.is_sample == false
+        && required(request.resource.data.product_name, 120)
+        && required(request.resource.data.quantity, 80)
+        && required(request.resource.data.destination, 80)
+        && required(request.resource.data.buyer_location, 80)
+        && optionalText(request.resource.data.details, 2000)
+        && optionalText(request.resource.data.buyer_name, 120);
+      allow update: if ((signedIn() && resource.data.buyer_id == me()) || isAdmin())
+        && changedOnly(['status'])
+        && request.resource.data.status in ['open', 'closed'];
+      allow delete: if (signedIn() && resource.data.buyer_id == me()) || isAdmin();
+    }
+
+    // ---------------------------------------------------------- quotations
+    // Id is "{rfqId}_{supplierId}": one quote per supplier per request.
+    match /quotes/{quoteId} {
+      allow read: if (signedIn() && (resource == null
+          || resource.data.buyer_id == me()
+          || resource.data.supplier_id == me()))
+        || isAdmin();
+
+      allow create: if supplierWritesQuote();
+      allow update: if (supplierWritesQuote()
+          && resource.data.supplier_id == me()
+          && resource.data.status == 'submitted')
+        || (signedIn()
+          && resource.data.buyer_id == me()
+          // Once accepted, a deal room exists; the quote is final.
+          && resource.data.status != 'accepted'
+          && changedOnly(['status'])
+          && request.resource.data.status in ['submitted', 'accepted', 'declined']);
+      allow delete: if false;
+
+      function supplierWritesQuote() {
+        let d = request.resource.data;
+        let rfq = get(/databases/$(database)/documents/rfqs/$(d.rfq_id)).data;
+        return isSupplier()
+          && d.supplier_id == me()
+          && quoteId == d.rfq_id + '_' + me()
+          && d.buyer_id != me()
+          && rfq.buyer_id == d.buyer_id
+          && rfq.status == 'open'
+          && d.status == 'submitted'
+          && required(d.price, 120)
+          && required(d.lead_time, 80)
+          && text(d.message, 2000)
+          && required(d.supplier_name, 120);
+      }
+    }
+
+    // -------------------------------------------------------- conversations
+    // Id is the two participant uids, sorted and joined with "_".
+    match /conversations/{conversationId} {
+      // Admins may read thread metadata (participants, last activity) only.
+      allow read: if (signedIn()
+          && (resource == null || me() in resource.data.participant_ids))
+        || isAdmin();
+      allow create: if isActiveMember() && validParticipants()
+        && withinWeeklyContacts(request.resource.data.participant_ids[0] == me()
+          ? request.resource.data.participant_ids[1]
+          : request.resource.data.participant_ids[0]);
+      allow update: if isActiveMember()
+        && me() in resource.data.participant_ids
+        && request.resource.data.participant_ids == resource.data.participant_ids;
+      allow delete: if false;
+
+      function validParticipants() {
+        let p = request.resource.data.participant_ids;
+        return p is list && p.size() == 2 && me() in p && p[0] != p[1]
+          && conversationId == p[0] + '_' + p[1];
+      }
+
+      match /messages/{messageId} {
+        // The id is the participants' uids (enforced on create), so
+        // membership can be checked without reading the parent document.
+        // Deliberately no admin access: messages are private.
+        allow read: if signedIn() && me() in conversationId.split('_');
+        allow create: if isActiveMember()
+          && request.resource.data.sender_id == me()
+          && me() in getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.participant_ids
+          && required(request.resource.data.text, 4000)
+          && request.resource.data.kind in ['text', 'inquiry', 'quote', 'image', 'deal']
+          && (request.resource.data.kind != 'image'
+            || (request.resource.data.meta.url is string
+              && request.resource.data.meta.url.matches('https://firebasestorage[.]googleapis[.]com/.*')));
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------------------------------------------------------------- usage
+    // usage/{uid}: allowance counters. The owner may only move a counter up
+    // by one in the current period, or start it at 1 in a new period, so
+    // they can't be reset; the limits themselves are checked where products
+    // and conversations are created.
+    match /usage/{userId} {
+      allow read: if (signedIn() && me() == userId) || isAdmin();
+      allow create, update: if signedIn() && me() == userId
+        && request.resource.data.keys().hasOnly(
+          ['product_month', 'products_this_month', 'contact_week', 'contacts_this_week'])
+        && counterOk('product_month', 'products_this_month', monthKey())
+        && counterOk('contact_week', 'contacts_this_week', weekKey());
+      allow delete: if false;
+
+      function counterOk(keyField, countField, current) {
+        let d = request.resource.data;
+        let old = resource == null ? {} : resource.data;
+        let unchanged = d.get(keyField, null) == old.get(keyField, null)
+          && d.get(countField, null) == old.get(countField, null);
+        let bumped = d.get(keyField, null) == current
+          && d.get(countField, 0) == (old.get(keyField, null) == current
+            ? old.get(countField, 0) + 1
+            : 1);
+        return unchanged || bumped;
+      }
+    }
+
+    // -------------------------------------------------------------- reviews
+    // reviews/{dealId}: the buyer of a completed deal rates the supplier,
+    // once. Public to read; totals are kept by the onReviewCreated function.
+    match /reviews/{dealId} {
+      allow read: if true;
+      allow create: if isActiveMember() && validReview();
+      allow update, delete: if false;
+
+      function validReview() {
+        let r = request.resource.data;
+        let deal = get(/databases/$(database)/documents/deals/$(dealId)).data;
+        return deal.buyer_id == me()
+          && deal.status == 'completed'
+          && r.deal_id == dealId
+          && r.buyer_id == me()
+          && r.supplier_id == deal.supplier_id
+          && r.rating is int && r.rating >= 1 && r.rating <= 5
+          && text(r.comment, 1000)
+          && required(r.buyer_name, 120)
+          && text(r.deal_title, 200);
+      }
+    }
+
+    // -------------------------------------------------------- verifications
+    // verifications/{uid}: a supplier's identity & business documents.
+    // Private to the owner and admins. The owner submits (or resubmits after
+    // changes were requested); only admins approve or reject.
+    match /verifications/{userId} {
+      allow read: if (signedIn() && me() == userId) || isAdmin();
+      allow create, update: if (isActiveMember() && me() == userId
+          && exists(/databases/$(database)/documents/suppliers/$(me()))
+          && (resource == null || resource.data.status != 'approved')
+          && validVerification())
+        || (isAdmin() && resource != null
+          && changedOnly(['status', 'reviewed_at', 'reviewed_by', 'rejection_reason'])
+          && request.resource.data.status in ['approved', 'rejected']
+          && request.resource.data.reviewed_by == me());
+      allow delete: if false;
+
+      function validDoc(doc) {
+        return doc.path is string
+          && doc.path.matches('verification_docs/' + userId + '/.*')
+          && doc.url is string
+          && doc.url.matches('https://firebasestorage[.]googleapis[.]com/.*');
+      }
+      function validVerification() {
+        let d = request.resource.data;
+        let docs = d.documents;
+        return d.status == 'submitted'
+          && required(d.legal_name, 160)
+          && required(d.registration_number, 60)
+          && text(d.tax_id, 60)
+          && required(d.address, 300)
+          && required(d.country, 80)
+          && required(d.representative_name, 120)
+          && required(d.representative_role, 80)
+          && d.id_type in ['nationalId', 'passport', 'driversLicence', 'votersCard']
+          && docs is map
+          && docs.keys().hasAll(['idFront', 'selfie', 'businessCertificate'])
+          && docs.keys().hasOnly(['idFront', 'idBack', 'selfie', 'businessCertificate', 'proofOfAddress'])
+          && (d.id_type == 'passport' || docs.keys().hasAll(['idBack']))
+          && validDoc(docs.idFront) && validDoc(docs.selfie) && validDoc(docs.businessCertificate)
+          && d.attempts is int
+          && d.get('reviewed_by', null) == null
+          && d.get('rejection_reason', null) == null;
+      }
+    }
+
+    // ---------------------------------------------------------------- deals
+    // deals/{quoteId}: opened by the buyer when accepting the quote; each
+    // stage is confirmed by its owner (supplier: proforma, production,
+    // shipped; buyer: payment, delivery), strictly one step at a time.
+    match /deals/{dealId} {
+      allow read: if (signedIn()
+          && (resource == null || me() in resource.data.participant_ids))
+        || isAdmin();
+      allow create: if isActiveMember() && validNewDeal();
+      allow update: if isActiveMember()
+        && me() in resource.data.participant_ids
+        && resource.data.status == 'active'
+        && untouched(['quote_id', 'rfq_id', 'title', 'price', 'lead_time',
+            'buyer_id', 'buyer_name', 'supplier_id', 'supplier_name',
+            'participant_ids', 'conversation_id', 'created_at'])
+        && (advancesStage() || cancelsDeal() || changedOnly(['updated_at']));
+      allow delete: if false;
+
+      function validNewDeal() {
+        let d = request.resource.data;
+        let q = getAfter(/databases/$(database)/documents/quotes/$(dealId)).data;
+        return q.buyer_id == me() && q.status == 'accepted'
+          && d.quote_id == dealId
+          && d.rfq_id == q.rfq_id
+          && d.buyer_id == me()
+          && d.supplier_id == q.supplier_id
+          && d.price == q.price
+          && d.lead_time == q.lead_time
+          && required(d.title, 200)
+          && required(d.buyer_name, 120)
+          && required(d.supplier_name, 120)
+          && d.participant_ids.size() == 2
+          && d.participant_ids.hasAll([me(), q.supplier_id])
+          && d.conversation_id == d.participant_ids[0] + '_' + d.participant_ids[1]
+          && d.stage == 0
+          && d.status == 'active';
+      }
+      // Stages 2 (payment) and 5 (delivery) are the buyer's.
+      function stageOwner(s) {
+        return s == 2 || s == 5 ? resource.data.buyer_id : resource.data.supplier_id;
+      }
+      function advancesStage() {
+        let s = request.resource.data.stage;
+        let step = request.resource.data.steps[string(s)];
+        return changedOnly(['stage', 'status', 'steps', 'updated_at'])
+          && s == resource.data.stage + 1 && s <= 5
+          && stageOwner(s) == me()
+          && request.resource.data.status == (s == 5 ? 'completed' : 'active')
+          && step.by == me()
+          && text(step.note, 200);
+      }
+      function cancelsDeal() {
+        return changedOnly(['status', 'cancelled_by', 'cancel_reason', 'updated_at'])
+          && resource.data.stage < 4
+          && request.resource.data.status == 'cancelled'
+          && request.resource.data.cancelled_by == me()
+          && text(request.resource.data.cancel_reason, 300);
+      }
+
+      match /documents/{docId} {
+        allow read: if isAdmin() || (signedIn()
+          && me() in get(/databases/$(database)/documents/deals/$(dealId)).data.participant_ids);
+        allow create: if isActiveMember()
+          && me() in get(/databases/$(database)/documents/deals/$(dealId)).data.participant_ids
+          && request.resource.data.uploaded_by == me()
+          && required(request.resource.data.name, 200)
+          && request.resource.data.url is string
+          && request.resource.data.url.matches('https://firebasestorage[.]googleapis[.]com/.*')
+          && request.resource.data.kind in ['proforma', 'invoice', 'packingList',
+              'certificate', 'billOfLading', 'paymentProof', 'photo', 'other'];
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------------------------------------------------------------- plans
+    match /plans/{planId} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && required(request.resource.data.name, 60)
+        && text(request.resource.data.price_label, 60)
+        && request.resource.data.features is list;
+      allow delete: if isAdmin() && planId != 'free';
+    }
+
+    // One upgrade request per member: plan_requests/{uid}.
+    match /plan_requests/{userId} {
+      allow read: if (signedIn() && me() == userId) || isAdmin();
+      allow create, update: if (isActiveMember() && me() == userId
+          && request.resource.data.status == 'pending'
+          && required(request.resource.data.requested_plan_id, 60)
+          && exists(/databases/$(database)/documents/plans/$(request.resource.data.requested_plan_id)))
+        || (isAdmin()
+          && resource != null
+          && changedOnly(['status', 'resolved_at'])
+          && request.resource.data.status in ['approved', 'declined']);
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------ payments
+    // Provider switches and PUBLIC keys only. Readable so the app can show
+    // which payment methods are available.
+    match /payment_settings/public {
+      allow read: if true;
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly(['paystack', 'flutterwave', 'return_url', 'updated_at', 'updated_by'])
+        && optionalText(request.resource.data.get('return_url', null), 300);
+    }
+    // Secret keys: admins can set them but nobody can read them back;
+    // only Cloud Functions (Admin SDK) use them.
+    match /payment_settings/secrets {
+      allow read: if false;
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly([
+          'paystack_secret_key', 'flutterwave_secret_key', 'flutterwave_secret_hash', 'updated_at'
+        ]);
+    }
+    // Notification email (SMTP) settings: admins only; the password is
+    // write-only and used by Cloud Functions.
+    match /mail_settings/config {
+      allow read: if isAdmin();
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly(['enabled', 'host', 'port', 'secure', 'user',
+            'from_name', 'from_email', 'app_url', 'has_password', 'updated_at', 'updated_by'])
+        && request.resource.data.enabled is bool
+        && text(request.resource.data.host, 200)
+        && request.resource.data.port is int
+        && text(request.resource.data.from_email, 200);
+    }
+    match /mail_settings/secrets {
+      allow read: if false;
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly(['smtp_password', 'updated_at']);
+    }
+
+    // Written only by the billing Cloud Functions.
+    match /payments/{reference} {
+      allow read: if (signedIn() && resource.data.uid == me()) || isAdmin();
+      allow write: if false;
+    }
+    match /subscriptions/{userId} {
+      allow read: if (signedIn() && me() == userId) || isAdmin();
+      allow write: if false;
+    }
+
+    // AI drafting usage counters, written only by the aiAssist function.
+    match /ai_usage/{userId} {
+      allow read: if (signedIn() && me() == userId) || isAdmin();
+      allow write: if false;
+    }
+
+    // ------------------------------------------------------- admin records
+    match /admins/{adminId} {
+      allow read: if (signedIn() && me() == adminId) || isAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    // Append-only audit trail.
+    match /admin_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.admin_id == me()
+        && required(request.resource.data.action, 120);
+      allow update, delete: if false;
+    }
+  }
+}

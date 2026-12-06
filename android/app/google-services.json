@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "920098111007",
+    "project_id": "utradexa",
+    "storage_bucket": "utradexa.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:920098111007:android:de428383fe3ae93ed25f2a",
+        "android_client_info": {
+          "package_name": "Com.company.Utradexa"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCMqF552urp6sWBhJ9GeNjA7duVmOub7Ys"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

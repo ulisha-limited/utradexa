@@ -1,0 +1,114 @@
+{
+    "flutter":  {
+                    "platforms":  {
+                                      "android":  {
+                                                      "default":  {
+                                                                      "projectId":  "utradexa",
+                                                                      "appId":  "1:920098111007:android:de428383fe3ae93ed25f2a",
+                                                                      "fileOutput":  "android/app/google-services.json"
+                                                                  }
+                                                  },
+                                      "dart":  {
+                                                   "lib/firebase_options.dart":  {
+                                                                                     "projectId":  "utradexa",
+                                                                                     "configurations":  {
+                                                                                                            "android":  "1:920098111007:android:de428383fe3ae93ed25f2a",
+                                                                                                            "web":  "1:920098111007:web:2cd234ffd1ac24fed25f2a"
+                                                                                                        }
+                                                                                 }
+                                               }
+                                  }
+                },
+    "firestore":  {
+                      "rules":  "firebase/firestore.rules",
+                      "indexes":  "firebase/firestore.indexes.json"
+                  },
+    "storage":  {
+                    "rules":  "firebase/storage.rules"
+                },
+    "functions":  [
+                      {
+                          "source":  "functions",
+                          "codebase":  "default",
+                          "runtime":  "nodejs22",
+                          "ignore":  [
+                                         "node_modules",
+                                         "*.test.js",
+                                         "*.local"
+                                     ]
+                      }
+                  ],
+    "emulators":  {
+                      "firestore":  {
+                                        "port":  8085
+                                    },
+                      "ui":  {
+                                 "enabled":  false
+                             }
+                  },
+    "hosting":  {
+                    "site":  "utradexa",
+                    "public":  "build/web",
+                    "ignore":  [
+                                   "firebase.json",
+                                   "**/.*"
+                               ],
+                    "rewrites":  [
+                                     {
+                                         "destination":  "/index.html",
+                                         "source":  "**"
+                                     }
+                                 ],
+                    "headers":  [
+                                    {
+                                        "headers":  [
+                                                        {
+                                                            "key":  "Cache-Control",
+                                                            "value":  "public, max-age=604800, s-maxage=31536000"
+                                                        }
+                                                    ],
+                                        "source":  "**/*.@(png|jpg|jpeg|svg|otf|ttf|woff2|wasm|frag|bin)"
+                                    },
+                                    {
+                                        "headers":  [
+                                                        {
+                                                            "key":  "Cache-Control",
+                                                            "value":  "public, max-age=0, must-revalidate, s-maxage=31536000"
+                                                        }
+                                                    ],
+                                        "source":  "**/*.@(js|json|html)"
+                                    },
+                                    {
+                                        "headers":  [
+                                                        {
+                                                            "key":  "Cache-Control",
+                                                            "value":  "public, max-age=0, must-revalidate, s-maxage=31536000"
+                                                        }
+                                                    ],
+                                        "source":  "/"
+                                    },
+                                    {
+                                        "headers":  [
+                                                        {
+                                                            "key":  "Cache-Control",
+                                                            "value":  "no-cache"
+                                                        }
+                                                    ],
+                                        "source":  "/@(flutter_service_worker.js|firebase-messaging-sw.js)"
+                                    },
+                                    {
+                                        "headers":  [
+                                                        {
+                                                            "key":  "X-Content-Type-Options",
+                                                            "value":  "nosniff"
+                                                        },
+                                                        {
+                                                            "key":  "Referrer-Policy",
+                                                            "value":  "strict-origin-when-cross-origin"
+                                                        }
+                                                    ],
+                                        "source":  "**"
+                                    }
+                                ]
+                }
+}

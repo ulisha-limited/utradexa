@@ -1,0 +1,55 @@
+rules_version = '2';
+
+// Product photos: public to view, writable only by the owning supplier.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /product_images/{ownerId}/{productId}/{fileName} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && request.auth.uid == ownerId
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if request.auth != null && request.auth.uid == ownerId;
+    }
+
+    // Chat photos: only the two participants (whose uids form the
+    // conversation id) can view; each uploads into their own folder.
+    match /chat_images/{conversationId}/{senderId}/{fileName} {
+      allow read: if request.auth != null
+        && request.auth.uid in conversationId.split('_');
+      allow create: if request.auth != null
+        && request.auth.uid == senderId
+        && senderId in conversationId.split('_')
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow update, delete: if false;
+    }
+
+    // Deal documents (invoices, certificates, photos): same participant
+    // check via the conversation id; images or PDFs up to 10 MB.
+    match /deal_docs/{conversationId}/{dealId}/{senderId}/{fileName} {
+      allow read: if request.auth != null
+        && request.auth.uid in conversationId.split('_');
+      allow create: if request.auth != null
+        && request.auth.uid == senderId
+        && senderId in conversationId.split('_')
+        && request.resource.size < 10 * 1024 * 1024
+        && (request.resource.contentType.matches('image/.*')
+          || request.resource.contentType == 'application/pdf');
+      allow update, delete: if false;
+    }
+
+    // Supplier verification documents: only the owner uploads and reads.
+    // Admins open them via the private download link stored in the owner's
+    // admin-only verification record.
+    match /verification_docs/{userId}/{fileName} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow create: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.size < 10 * 1024 * 1024
+        && (request.resource.contentType.matches('image/.*')
+          || request.resource.contentType == 'application/pdf');
+      allow update, delete: if false;
+    }
+  }
+}

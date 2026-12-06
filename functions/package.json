@@ -1,0 +1,20 @@
+{
+  "name": "utrade-functions",
+  "description": "U-TRADE Cloud Functions: message notifications",
+  "private": true,
+  "main": "index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "deploy": "firebase deploy --only functions --project utradexa",
+    "logs": "firebase functions:log --project utradexa"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "firebase-admin": "^14.5.1",
+    "firebase-functions": "^7.4.0",
+    "nodemailer": "^7.0.13"
+  }
+}
